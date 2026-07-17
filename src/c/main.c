@@ -73,11 +73,25 @@ static const uint32_t s_digit_resources[10] = {
   RESOURCE_ID_DIGIT_9,
 };
 
-static const uint8_t s_bayer_4x4[16] = {
-   0,  8,  2, 10,
-  12,  4, 14,  6,
-   3, 11,  1,  9,
-  15,  7, 13,  5,
+// A void-and-cluster threshold map keeps RGB222 rounding noise visually even
+// without the conspicuous lattice produced by a small Bayer matrix.
+static const uint8_t s_blue_noise_16x16[256] = {
+  162, 250,  47, 166,  64, 114, 171,  80, 140, 249, 118,  22, 243,  87, 215, 105,
+   65, 117,  91, 218, 136, 241,  33, 224,   0,  72, 206, 169, 137,  44, 180,  27,
+  202,  35, 175,   1,  76, 155,  57, 189, 109, 151,  50,  92, 221,  70, 148, 230,
+  129, 242, 141, 193, 226,  98, 205, 125,  38, 176, 239,  12, 188, 112,  19,  85,
+    9, 103,  68,  30, 116,  51,  20, 251,  86, 213,  62, 128,  39, 252, 157, 195,
+   60, 172, 207, 154, 245, 179, 134, 163,   8, 143, 100, 164, 203,  96,  52, 236,
+  115, 225,  48,  93,   6,  79, 229,  67, 196, 223,  26, 233,  75,   2, 183, 142,
+   81,  15, 127, 216, 191, 149,  31, 107,  42, 122,  55, 178, 145, 124, 219,  29,
+  194, 240, 146,  36,  71, 121, 201, 168, 244, 186,  90,  21, 248, 104,  69, 165,
+  108,  53, 182, 101, 246,  16, 222,  84,  13, 132, 212, 159,  58, 208,  40, 234,
+  152,  89,  25, 210, 161,  56, 139,  45, 153,  63, 235, 119,  11, 170, 133,   5,
+  200, 253, 135,  66, 111, 187,  95, 254, 173, 106,  34,  78, 198,  94, 227,  77,
+  113,  18, 177, 232,   3, 217,  32, 199,   7, 220, 190, 147, 255,  28, 184,  46,
+  214,  61, 156,  43,  83, 150, 131,  73, 120,  54, 130,  17,  74, 110, 144, 167,
+   82, 228,  97, 123, 247, 181,  49, 237, 160,  88, 231, 174, 211,  59, 238,  37,
+   10, 138, 192,  23, 209,  14, 102, 204,  24, 185,  41,  99, 158,   4, 126, 197,
 };
 
 static Window *s_window;
@@ -420,7 +434,8 @@ static GColor darken_color(GColor source, int16_t x, int16_t y) {
     return GColorBlack;
   }
 
-  const uint8_t threshold = s_bayer_4x4[((y & 3) << 2) | (x & 3)];
+  const uint8_t threshold =
+      s_blue_noise_16x16[((y & 15) << 4) | (x & 15)];
   const uint8_t retained = 100 - s_shade;
   GColor result = GColorBlack;
   const uint8_t components[3] = {source.r, source.g, source.b};
@@ -430,7 +445,7 @@ static GColor darken_color(GColor source, int16_t x, int16_t y) {
     const uint16_t scaled = components[i] * retained;
     uint8_t value = scaled / 100;
     const uint8_t remainder = scaled % 100;
-    if (remainder * 16 > (uint16_t)(threshold * 100 + 50)) {
+    if ((uint32_t)remainder * 256 > (uint32_t)threshold * 100 + 50) {
       ++value;
     }
     darkened[i] = MIN(value, components[i]);

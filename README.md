@@ -79,8 +79,10 @@ keeps a copy and resends it after the watchface starts or reconnects.
 
 The renderer keeps one adaptive 4-bit background and four small digit masks. A
 single framebuffer pass preserves photo colors inside the digits and applies the
-selected shade everywhere else. Round displays use per-row framebuffer bounds,
-so rendering stays inside the circular pixel region.
+selected shade everywhere else. A blue-noise threshold map makes the limited
+RGB222 shade steps read as fine grain instead of a repeating grid. Round displays
+use per-row framebuffer bounds, so rendering stays inside the circular pixel
+region.
 
 ## Assets and release material
 

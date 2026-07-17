@@ -1,7 +1,7 @@
 {
   "name": "fields-of-gold",
-  "author": "Yuriy Galanter",
-  "version": "1.1.0",
+  "author": "Comfortably Numb",
+  "version": "1.2.0",
   "description": "Photo-masked oversized digital clock with presets and custom backgrounds",
   "keywords": ["pebble-app", "watchface"],
   "private": true,
