@@ -1,0 +1,6 @@
+build/
+node_modules/
+.waf-*
+.lock-waf_*
+*.pyc
+__pycache__/
