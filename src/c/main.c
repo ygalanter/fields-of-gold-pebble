@@ -23,6 +23,7 @@ enum {
   IMAGE_REQUEST_RETRIES = 3,
   IMAGE_REQUEST_DELAY_MS = 1500,
   IMAGE_TRANSFER_TIMEOUT_MS = 10000,
+  BACKGROUND_RELOAD_DELAY_MS = 100,
 };
 
 enum PersistKey {
@@ -50,6 +51,12 @@ typedef struct __attribute__((__packed__)) {
   uint32_t length;
   uint16_t checksum;
 } PhotoMetadata;
+
+typedef enum {
+  RENDER_ACTIVE,
+  RENDER_SUSPENDED,
+  RENDER_RESTORE_PENDING,
+} RenderState;
 
 static const uint32_t s_background_resources[PRESET_COUNT] = {
   RESOURCE_ID_BG_AQUARIUM,
@@ -97,7 +104,8 @@ static const uint8_t s_blue_noise_16x16[256] = {
 static Window *s_window;
 static Layer *s_face_layer;
 static GBitmap *s_background;
-static GBitmap *s_digit_masks[4];
+static GBitmap *s_digit_bitmaps[10];
+static uint8_t s_digit_refcounts[10];
 static int8_t s_digits[4] = {-1, -1, -1, -1};
 
 static uint8_t *s_custom_data;
@@ -120,6 +128,34 @@ static AppTimer *s_transfer_timer;
 
 static AppTimer *s_request_timer;
 static uint8_t s_request_attempts;
+
+static AppTimer *s_restore_timer;
+static RenderState s_render_state = RENDER_ACTIVE;
+static bool s_has_composed_frame;
+
+static bool render_is_active(void) {
+  return s_render_state == RENDER_ACTIVE;
+}
+
+static void mark_face_dirty(void) {
+  if (render_is_active() && s_face_layer) {
+    layer_mark_dirty(s_face_layer);
+  }
+}
+
+static void cancel_restore_timer(void) {
+  if (s_restore_timer) {
+    app_timer_cancel(s_restore_timer);
+    s_restore_timer = NULL;
+  }
+}
+
+static void cancel_request_timer(void) {
+  if (s_request_timer) {
+    app_timer_cancel(s_request_timer);
+    s_request_timer = NULL;
+  }
+}
 
 static uint16_t read_le16(const uint8_t *data) {
   return (uint16_t)data[0] | ((uint16_t)data[1] << 8);
@@ -171,7 +207,21 @@ static void destroy_background(void) {
   s_visible_preset = -1;
 }
 
+static void release_preset_background(void) {
+  // Custom GBitmaps own phone-provided backing data. Keep them resident because
+  // older firmware may not be able to persist/reconstruct that data locally.
+  if (!s_background || s_background_is_custom) {
+    return;
+  }
+  gbitmap_destroy(s_background);
+  s_background = NULL;
+  s_visible_preset = -1;
+}
+
 static bool load_preset(uint8_t preset) {
+  if (!render_is_active()) {
+    return false;
+  }
   if (preset >= PRESET_COUNT) {
     preset = DEFAULT_BACKGROUND;
   }
@@ -188,9 +238,7 @@ static bool load_preset(uint8_t preset) {
   if (s_background) {
     s_visible_preset = preset;
   }
-  if (s_face_layer) {
-    layer_mark_dirty(s_face_layer);
-  }
+  mark_face_dirty();
   return s_background != NULL;
 }
 
@@ -380,6 +428,27 @@ static bool persist_photo(const uint8_t *data, uint32_t length,
   return true;
 }
 
+typedef struct {
+  const uint8_t *data;
+  const GColor *palette;
+  uint16_t bytes_per_row;
+  bool fast_4bit;
+  const GBitmap *bitmap;
+} BackgroundView;
+
+typedef struct {
+  const uint8_t *data;
+  uint16_t bytes_per_row;
+  uint8_t visible_indices;
+  bool fast_1bit;
+  const GBitmap *bitmap;
+} DigitView;
+
+typedef struct {
+  uint8_t base[4];
+  uint8_t cutoff[4];
+} ShadeMap;
+
 static GColor sample_bitmap(const GBitmap *bitmap, int16_t x, int16_t y) {
   if (!bitmap) {
     return GColorBlack;
@@ -414,55 +483,122 @@ static GColor sample_bitmap(const GBitmap *bitmap, int16_t x, int16_t y) {
   return palette ? palette[index] : GColorBlack;
 }
 
-static bool digit_contains_pixel(uint8_t position, int16_t x, int16_t y,
-                                 GRect face_bounds) {
-  const GRect frame = digit_frame(face_bounds, position);
-  if (!grect_contains_point(&frame, &GPoint(x, y)) || !s_digit_masks[position]) {
+static BackgroundView make_background_view(const GBitmap *bitmap,
+                                           GRect face_bounds) {
+  BackgroundView view = {.bitmap = bitmap};
+  if (!bitmap) {
+    return view;
+  }
+  const GRect bounds = gbitmap_get_bounds(bitmap);
+  view.data = gbitmap_get_data(bitmap);
+  view.palette = gbitmap_get_palette(bitmap);
+  view.bytes_per_row = gbitmap_get_bytes_per_row(bitmap);
+  view.fast_4bit = view.data && view.palette &&
+                   gbitmap_get_format(bitmap) == GBitmapFormat4BitPalette &&
+                   bounds.origin.x == 0 && bounds.origin.y == 0 &&
+                   bounds.size.w == face_bounds.size.w &&
+                   bounds.size.h == face_bounds.size.h;
+  return view;
+}
+
+static DigitView make_digit_view(const GBitmap *bitmap) {
+  DigitView view = {.bitmap = bitmap};
+  if (!bitmap) {
+    return view;
+  }
+  view.data = gbitmap_get_data(bitmap);
+  view.bytes_per_row = gbitmap_get_bytes_per_row(bitmap);
+  const GColor *palette = gbitmap_get_palette(bitmap);
+  if (view.data && palette &&
+      gbitmap_get_format(bitmap) == GBitmapFormat1BitPalette) {
+    for (uint8_t index = 0; index < 2; ++index) {
+      const GColor color = palette[index];
+      if (color.a > 0 && (color.r || color.g || color.b)) {
+        view.visible_indices |= (uint8_t)(1 << index);
+      }
+    }
+    view.fast_1bit = true;
+  }
+  return view;
+}
+
+static inline GColor background_color_at(const BackgroundView *view,
+                                         const uint8_t *fast_row,
+                                         int16_t x, int16_t y) {
+  if (view->fast_4bit) {
+    const uint8_t packed = fast_row[x >> 1];
+    const uint8_t index =
+        (x & 1) ? (packed & 0x0F) : (packed >> 4);
+    return view->palette[index];
+  }
+  return sample_bitmap(view->bitmap, x, y);
+}
+
+static inline __attribute__((always_inline)) bool digit_contains_pixel(
+    const DigitView *view, int16_t x, int16_t y) {
+  if (!view->bitmap) {
     return false;
   }
-  const GColor color = sample_bitmap(s_digit_masks[position],
-                                     x - frame.origin.x, y - frame.origin.y);
+  if (view->fast_1bit) {
+    const uint8_t *row = view->data + (uint32_t)y * view->bytes_per_row;
+    const uint8_t index = (row[x >> 3] >> (7 - (x & 7))) & 0x01;
+    return (view->visible_indices & (1 << index)) != 0;
+  }
+  const GColor color = sample_bitmap(view->bitmap, x, y);
   return color.a > 0 && (color.r || color.g || color.b);
 }
 
-static GColor darken_color(GColor source, int16_t x, int16_t y) {
-  if (s_shade == 0) {
-    source.a = 3;
-    return source;
-  }
-  if (s_shade >= 100) {
-    return GColorBlack;
-  }
-
-  const uint8_t threshold =
-      s_blue_noise_16x16[((y & 15) << 4) | (x & 15)];
+static ShadeMap make_shade_map(void) {
+  ShadeMap map;
   const uint8_t retained = 100 - s_shade;
-  GColor result = GColorBlack;
-  const uint8_t components[3] = {source.r, source.g, source.b};
-  uint8_t darkened[3];
-
-  for (uint8_t i = 0; i < 3; ++i) {
-    const uint16_t scaled = components[i] * retained;
-    uint8_t value = scaled / 100;
+  for (uint8_t component = 0; component < 4; ++component) {
+    const uint16_t scaled = component * retained;
+    map.base[component] = scaled / 100;
     const uint8_t remainder = scaled % 100;
-    if ((uint32_t)remainder * 256 > (uint32_t)threshold * 100 + 50) {
-      ++value;
-    }
-    darkened[i] = MIN(value, components[i]);
+    // Exactly equivalent to:
+    // remainder * 256 > threshold * 100 + 50
+    map.cutoff[component] =
+        (uint8_t)(((uint16_t)remainder * 256 + 49) / 100);
   }
+  return map;
+}
 
+static inline GColor darken_color(GColor source, const ShadeMap *map,
+                                  uint8_t threshold) {
+  GColor result;
   result.a = 3;
-  result.r = darkened[0];
-  result.g = darkened[1];
-  result.b = darkened[2];
+  result.r = map->base[source.r] + (threshold < map->cutoff[source.r]);
+  result.g = map->base[source.g] + (threshold < map->cutoff[source.g]);
+  result.b = map->base[source.b] + (threshold < map->cutoff[source.b]);
   return result;
+}
+
+static void draw_time_placeholder(GContext *ctx, GRect bounds) {
+  graphics_context_set_fill_color(ctx, GColorBlack);
+  graphics_fill_rect(ctx, bounds, 0, GCornerNone);
+  graphics_context_set_compositing_mode(ctx, GCompOpSet);
+  for (uint8_t position = 0; position < 4; ++position) {
+    const int8_t value = s_digits[position];
+    if (value >= 0 && s_digit_bitmaps[(uint8_t)value]) {
+      graphics_draw_bitmap_in_rect(ctx, s_digit_bitmaps[(uint8_t)value],
+                                   digit_frame(bounds, position));
+    }
+  }
 }
 
 static void face_update_proc(Layer *layer, GContext *ctx) {
   const GRect bounds = layer_get_bounds(layer);
+  if (s_render_state == RENDER_RESTORE_PENDING && !s_has_composed_frame) {
+    // Give a newly launched process an inexpensive time-only frame while the
+    // system finishes its reveal animation. The photo follows after focus.
+    draw_time_placeholder(ctx, bounds);
+    return;
+  }
+  if (!render_is_active()) {
+    return;
+  }
   if (!s_background) {
-    graphics_context_set_fill_color(ctx, GColorBlack);
-    graphics_fill_rect(ctx, bounds, 0, GCornerNone);
+    draw_time_placeholder(ctx, bounds);
     return;
   }
 
@@ -473,37 +609,103 @@ static void face_update_proc(Layer *layer, GContext *ctx) {
     return;
   }
 
+  const BackgroundView background = make_background_view(s_background, bounds);
+  DigitView digits[4];
+  for (uint8_t position = 0; position < 4; ++position) {
+    const int8_t value = s_digits[position];
+    digits[position] = make_digit_view(
+        value >= 0 ? s_digit_bitmaps[(uint8_t)value] : NULL);
+  }
+  const ShadeMap shade_map = make_shade_map();
+
   for (int16_t y = 0; y < bounds.size.h; ++y) {
     GBitmapDataRowInfo row = gbitmap_get_data_row_info(framebuffer, y);
     const int16_t min_x = MAX((int16_t)0, row.min_x);
     const int16_t max_x = MIN((int16_t)(bounds.size.w - 1), row.max_x);
+    const uint8_t *background_row =
+        background.fast_4bit
+            ? background.data + (uint32_t)y * background.bytes_per_row
+            : NULL;
+    int8_t row_position = -1;
+    int16_t digit_y = 0;
+    if (y >= DIGIT_TOP_Y && y < DIGIT_TOP_Y + DIGIT_HEIGHT) {
+      row_position = 0;
+      digit_y = y - DIGIT_TOP_Y;
+    } else if (y >= DIGIT_BOTTOM_Y &&
+               y < DIGIT_BOTTOM_Y + DIGIT_HEIGHT) {
+      row_position = 2;
+      digit_y = y - DIGIT_BOTTOM_Y;
+    }
+    const uint8_t *noise_row =
+        &s_blue_noise_16x16[(uint8_t)(y & 15) << 4];
+
     for (int16_t x = min_x; x <= max_x; ++x) {
-      GColor color = sample_bitmap(s_background, x, y);
       bool in_digit = false;
-      for (uint8_t position = 0; position < 4 && !in_digit; ++position) {
-        in_digit = digit_contains_pixel(position, x, y, bounds);
+      if (s_shade != 0 && row_position >= 0) {
+        if (x >= DIGIT_LEFT_X && x < DIGIT_LEFT_X + DIGIT_WIDTH) {
+          in_digit = digit_contains_pixel(&digits[(uint8_t)row_position],
+                                          x - DIGIT_LEFT_X, digit_y);
+        } else if (x >= DIGIT_RIGHT_X &&
+                   x < DIGIT_RIGHT_X + DIGIT_WIDTH) {
+          in_digit = digit_contains_pixel(
+              &digits[(uint8_t)(row_position + 1)],
+              x - DIGIT_RIGHT_X, digit_y);
+        }
       }
-      if (!in_digit) {
-        color = darken_color(color, x, y);
-      } else {
+
+      if (s_shade >= 100 && !in_digit) {
+        row.data[x] = GColorBlack.argb;
+        continue;
+      }
+
+      GColor color = background_color_at(&background, background_row, x, y);
+      if (s_shade == 0 || in_digit) {
         color.a = 3;
+      } else {
+        color = darken_color(color, &shade_map, noise_row[x & 15]);
       }
       row.data[x] = color.argb;
     }
   }
 
   graphics_release_frame_buffer(ctx, framebuffer);
+  s_has_composed_frame = true;
+}
+
+static void release_digit(uint8_t value) {
+  if (value > 9 || s_digit_refcounts[value] == 0) {
+    return;
+  }
+  --s_digit_refcounts[value];
+  if (s_digit_refcounts[value] == 0 && s_digit_bitmaps[value]) {
+    gbitmap_destroy(s_digit_bitmaps[value]);
+    s_digit_bitmaps[value] = NULL;
+  }
 }
 
 static void set_digit(uint8_t position, uint8_t value) {
-  if (position >= 4 || value > 9 || s_digits[position] == value) {
+  if (position >= 4 || value > 9) {
     return;
   }
-  if (s_digit_masks[position]) {
-    gbitmap_destroy(s_digit_masks[position]);
+  const int8_t previous = s_digits[position];
+  if (previous == value && s_digit_bitmaps[value]) {
+    return;
   }
-  s_digit_masks[position] = gbitmap_create_with_resource(s_digit_resources[value]);
-  s_digits[position] = s_digit_masks[position] ? value : -1;
+
+  GBitmap *bitmap = s_digit_bitmaps[value];
+  if (!bitmap) {
+    bitmap = gbitmap_create_with_resource(s_digit_resources[value]);
+    if (!bitmap) {
+      return;
+    }
+    s_digit_bitmaps[value] = bitmap;
+  }
+
+  ++s_digit_refcounts[value];
+  s_digits[position] = value;
+  if (previous >= 0) {
+    release_digit((uint8_t)previous);
+  }
 }
 
 static void update_time(struct tm *tick_time) {
@@ -525,13 +727,13 @@ static void update_time(struct tm *tick_time) {
   set_digit(1, hour % 10);
   set_digit(2, tick_time->tm_min / 10);
   set_digit(3, tick_time->tm_min % 10);
-  if (s_face_layer) {
-    layer_mark_dirty(s_face_layer);
-  }
+  mark_face_dirty();
 }
 
 static void tick_handler(struct tm *tick_time, TimeUnits units_changed) {
-  update_time(tick_time);
+  if (render_is_active()) {
+    update_time(tick_time);
+  }
 }
 
 static void schedule_image_request(void);
@@ -581,7 +783,7 @@ static bool needs_phone_photo(void) {
 
 static void request_image_callback(void *context) {
   s_request_timer = NULL;
-  if (!needs_phone_photo() || s_transfer_active ||
+  if (!render_is_active() || !needs_phone_photo() || s_transfer_active ||
       !connection_service_peek_pebble_app_connection()) {
     return;
   }
@@ -601,7 +803,8 @@ static void request_image_callback(void *context) {
 }
 
 static void schedule_image_request(void) {
-  if (s_request_timer || s_request_attempts >= IMAGE_REQUEST_RETRIES ||
+  if (!render_is_active() || s_request_timer ||
+      s_request_attempts >= IMAGE_REQUEST_RETRIES ||
       !needs_phone_photo()) {
     return;
   }
@@ -613,6 +816,9 @@ static void schedule_image_request(void) {
 }
 
 static void show_custom_or_fallback(bool request_if_missing) {
+  if (!render_is_active()) {
+    return;
+  }
   if (!s_background_is_custom && !load_persisted_photo()) {
     s_custom_refresh_needed = true;
     load_preset(s_last_preset);
@@ -621,9 +827,7 @@ static void show_custom_or_fallback(bool request_if_missing) {
     s_request_attempts = 0;
     schedule_image_request();
   }
-  if (s_face_layer) {
-    layer_mark_dirty(s_face_layer);
-  }
+  mark_face_dirty();
 }
 
 static void begin_transfer(uint16_t width, uint16_t height, uint32_t length,
@@ -636,10 +840,7 @@ static void begin_transfer(uint16_t width, uint16_t height, uint32_t length,
     return;
   }
 
-  if (s_request_timer) {
-    app_timer_cancel(s_request_timer);
-    s_request_timer = NULL;
-  }
+  cancel_request_timer();
   cancel_transfer();
   s_custom_refresh_needed = true;
   remember_pending_photo(checksum);
@@ -667,7 +868,7 @@ static void begin_transfer(uint16_t width, uint16_t height, uint32_t length,
 static void fail_transfer(const char *reason) {
   APP_LOG(APP_LOG_LEVEL_WARNING, "Image transfer failed: %s", reason);
   cancel_transfer();
-  if (!s_background) {
+  if (render_is_active() && !s_background) {
     load_preset(s_last_preset);
   }
   if (s_background_choice == CUSTOM_BACKGROUND) {
@@ -723,9 +924,7 @@ static void finish_transfer(uint32_t length, uint16_t checksum) {
   }
   APP_LOG(APP_LOG_LEVEL_INFO, "Custom image ready%s",
           stored ? " and persisted" : " (phone-backed)");
-  if (s_face_layer) {
-    layer_mark_dirty(s_face_layer);
-  }
+  mark_face_dirty();
 }
 
 static int32_t tuple_integer(const Tuple *tuple) {
@@ -747,22 +946,33 @@ static void inbox_received_handler(DictionaryIterator *iterator, void *context) 
   Tuple *shade = dict_find(iterator, MESSAGE_KEY_SHADE);
 
   if (shade) {
-    s_shade = (uint8_t)CLAMP(tuple_integer(shade), 0, 100);
-    persist_write_int(PERSIST_SHADE, s_shade);
-    if (s_face_layer) {
-      layer_mark_dirty(s_face_layer);
+    const uint8_t new_shade =
+        (uint8_t)CLAMP(tuple_integer(shade), 0, 100);
+    if (new_shade != s_shade) {
+      s_shade = new_shade;
+      persist_write_int(PERSIST_SHADE, s_shade);
+      mark_face_dirty();
     }
   }
 
   if (background) {
     const uint8_t choice = (uint8_t)CLAMP(tuple_integer(background), 0,
                                           CUSTOM_BACKGROUND);
-    s_background_choice = choice;
-    persist_write_int(PERSIST_BACKGROUND, choice);
+    if (choice != s_background_choice) {
+      s_background_choice = choice;
+      persist_write_int(PERSIST_BACKGROUND, choice);
+    }
     if (choice < PRESET_COUNT) {
       cancel_transfer();
-      s_last_preset = choice;
-      persist_write_int(PERSIST_LAST_PRESET, choice);
+      if (s_last_preset != choice) {
+        s_last_preset = choice;
+        persist_write_int(PERSIST_LAST_PRESET, choice);
+      }
+      // A preset selected while covered must discard any retained custom data,
+      // but the inexpensive preset itself stays lazy until focus is restored.
+      if (!render_is_active() && s_background_is_custom) {
+        destroy_background();
+      }
       load_preset(choice);
     } else {
       // A newly selected photo follows with IMAGE_BEGIN. If this save only
@@ -881,6 +1091,62 @@ static void load_settings(void) {
   }
 }
 
+static void suspend_rendering(void) {
+  s_render_state = RENDER_SUSPENDED;
+  cancel_restore_timer();
+  cancel_request_timer();
+  release_preset_background();
+}
+
+static void restore_rendering_callback(void *context) {
+  s_restore_timer = NULL;
+  if (s_render_state != RENDER_RESTORE_PENDING || !s_face_layer) {
+    return;
+  }
+
+  s_render_state = RENDER_ACTIVE;
+  if (s_background_choice == CUSTOM_BACKGROUND) {
+    show_custom_or_fallback(true);
+  } else {
+    load_preset(s_background_choice);
+  }
+  update_time(NULL);
+  mark_face_dirty();
+}
+
+static void schedule_render_restore(void) {
+  if (s_render_state == RENDER_RESTORE_PENDING && s_restore_timer) {
+    return;
+  }
+  cancel_restore_timer();
+  s_render_state = RENDER_RESTORE_PENDING;
+  s_restore_timer = app_timer_register(BACKGROUND_RELOAD_DELAY_MS,
+                                       restore_rendering_callback, NULL);
+  if (!s_restore_timer) {
+    APP_LOG(APP_LOG_LEVEL_WARNING,
+            "Could not schedule background restore");
+    restore_rendering_callback(NULL);
+  }
+}
+
+static void focus_will_change(bool in_focus) {
+  if (!in_focus) {
+    suspend_rendering();
+  }
+}
+
+static void focus_did_change(bool in_focus) {
+  if (!in_focus) {
+    // Idempotently catch anything installed while the outgoing animation ran.
+    suspend_rendering();
+    return;
+  }
+  if (s_render_state == RENDER_ACTIVE) {
+    return;
+  }
+  schedule_render_restore();
+}
+
 static void window_load(Window *window) {
   Layer *root = window_get_root_layer(window);
   s_face_layer = layer_create(layer_get_bounds(root));
@@ -891,26 +1157,30 @@ static void window_load(Window *window) {
   layer_set_update_proc(s_face_layer, face_update_proc);
   layer_add_child(root, s_face_layer);
 
-  if (s_background_choice == CUSTOM_BACKGROUND) {
-    show_custom_or_fallback(true);
-  } else {
-    load_preset(s_background_choice);
-  }
+  // Launcher return animations should not wait for image decoding, custom
+  // persistence reads, or the first full-frame render. The initial did-focus
+  // event starts the delay after that animation has completed.
+  s_render_state = RENDER_RESTORE_PENDING;
+  s_has_composed_frame = false;
   update_time(NULL);
 }
 
 static void window_unload(Window *window) {
-  if (s_request_timer) {
-    app_timer_cancel(s_request_timer);
-    s_request_timer = NULL;
-  }
+  s_render_state = RENDER_SUSPENDED;
+  cancel_restore_timer();
+  cancel_request_timer();
   cancel_transfer();
-  for (uint8_t i = 0; i < 4; ++i) {
-    if (s_digit_masks[i]) {
-      gbitmap_destroy(s_digit_masks[i]);
-      s_digit_masks[i] = NULL;
+  for (uint8_t value = 0; value < 10; ++value) {
+    if (s_digit_bitmaps[value]) {
+      gbitmap_destroy(s_digit_bitmaps[value]);
+      s_digit_bitmaps[value] = NULL;
     }
+    s_digit_refcounts[value] = 0;
   }
+  for (uint8_t position = 0; position < 4; ++position) {
+    s_digits[position] = -1;
+  }
+  s_has_composed_frame = false;
   destroy_background();
   if (s_face_layer) {
     layer_destroy(s_face_layer);
@@ -935,6 +1205,10 @@ static void init(void) {
   });
 
   tick_timer_service_subscribe(MINUTE_UNIT, tick_handler);
+  app_focus_service_subscribe_handlers((AppFocusHandlers){
+    .will_focus = focus_will_change,
+    .did_focus = focus_did_change,
+  });
   connection_service_subscribe((ConnectionHandlers){
     .pebble_app_connection_handler = connection_handler,
   });
@@ -955,6 +1229,8 @@ static void init(void) {
 }
 
 static void deinit(void) {
+  app_focus_service_unsubscribe();
+  cancel_restore_timer();
   tick_timer_service_unsubscribe();
   connection_service_unsubscribe();
   app_message_deregister_callbacks();
