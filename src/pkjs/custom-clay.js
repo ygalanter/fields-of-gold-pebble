@@ -280,12 +280,20 @@ module.exports = function() {
         nextBlue[x + 2] += errorBlue / 16;
       }
 
+      var recycledRed = currentRed;
+      var recycledGreen = currentGreen;
+      var recycledBlue = currentBlue;
       currentRed = nextRed;
       currentGreen = nextGreen;
       currentBlue = nextBlue;
-      nextRed = new Float32Array(width + 2);
-      nextGreen = new Float32Array(width + 2);
-      nextBlue = new Float32Array(width + 2);
+      nextRed = recycledRed;
+      nextGreen = recycledGreen;
+      nextBlue = recycledBlue;
+      for (var clear = 0; clear < width + 2; clear += 1) {
+        nextRed[clear] = 0;
+        nextGreen[clear] = 0;
+        nextBlue[clear] = 0;
+      }
     }
 
     var paletteOffset = 12 + pixelBytes;

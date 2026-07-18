@@ -124,6 +124,15 @@ function saveImage(encoded, width, height) {
 function loadImage(width, height) {
   var key = storageKey(width, height);
   var record = volatileImages[key];
+  if (record && record.bytes && record.version === 1 &&
+      record.width === width && record.height === height && record.data &&
+      record.bytes.length === record.length) {
+    // saveImage() and the first storage read already validated these bytes.
+    // Reuse them during retries and acknowledgements instead of repeatedly
+    // decoding and checksumming the same 12-34KB base64 payload.
+    record.dirty = record.dirty === true;
+    return record;
+  }
   if (!record) {
     var stored;
     try {

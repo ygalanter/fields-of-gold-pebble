@@ -77,12 +77,19 @@ keeps a copy and resends it after the watchface starts or reconnects.
 
 ## Rendering
 
-The renderer keeps one adaptive 4-bit background and four small digit masks. A
-single framebuffer pass preserves photo colors inside the digits and applies the
-selected shade everywhere else. A blue-noise threshold map makes the limited
-RGB222 shade steps read as fine grain instead of a repeating grid. Round displays
-use per-row framebuffer bounds, so rendering stays inside the circular pixel
-region.
+The renderer keeps one adaptive 4-bit background and shares digit masks when the
+same numeral appears more than once. A single optimized framebuffer pass
+preserves photo colors inside the digits and applies the selected shade
+everywhere else. A blue-noise threshold map makes the limited RGB222 shade steps
+read as fine grain instead of a repeating grid. Round displays use per-row
+framebuffer bounds, so rendering stays inside the circular pixel region.
+
+Preset backgrounds are released as the watchface loses focus. Image loading and
+the first full-frame redraw are deferred for 100 ms after focus returns, leaving
+launcher and menu transitions responsive; a lightweight time-only frame is ready
+first when a new process launches. Custom photos remain resident across short
+focus changes because firmware with limited persistence may otherwise need the
+phone to resend them.
 
 ## Assets and release material
 
